@@ -1,0 +1,21 @@
+{
+  "name": "claude-compact-reminder",
+  "version": "1.0.0",
+  "description": "Auto-remind to /compact when Claude Code context window gets full",
+  "bin": {
+    "claude-compact-reminder": "bin/claude-compact-reminder"
+  },
+  "keywords": [
+    "claude-code",
+    "hooks",
+    "context-window",
+    "compact",
+    "cli"
+  ],
+  "author": "abhattacherjee",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/abhattacherjee/claude-compact-reminder.git"
+  }
+}

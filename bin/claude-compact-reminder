@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+set -eu
+
+CLAUDE_DIR="$HOME/.claude"
+HOOKS_DIR="$CLAUDE_DIR/hooks"
+DEST="$HOOKS_DIR/compact-reminder.py"
+SETTINGS="$CLAUDE_DIR/settings.json"
+
+echo "Claude Compact Reminder — Hook Installer"
+echo ""
+
+mkdir -p "$HOOKS_DIR"
+
+# 1. Write the hook script
+cat > "$DEST" << 'HOOK'
+#!/usr/bin/env python3
+"""
+Compact Reminder Hook for Claude Code
+Hook: UserPromptSubmit
+
+Estimates context window usage from the conversation transcript and reminds
+the user (via Claude) to /compact when usage exceeds a threshold.
+
+Also detects "new task" signals in the user's prompt.
+
+Output to stdout is prepended to the user's message as a system-reminder.
+
+NOTE: Uses only Python standard library (no external dependencies).
+
+Configuration via environment variables:
+  COMPACT_REMINDER_THRESHOLD=0.50       # 0.0-1.0, fraction to trigger
+  COMPACT_REMINDER_CONTEXT_WINDOW=1000000  # total context tokens
+  COMPACT_REMINDER_SYSTEM_OVERHEAD=100000  # system prompt overhead tokens
+"""
+
+import sys
+import json
+import os
+
+USAGE_THRESHOLD = float(os.getenv("COMPACT_REMINDER_THRESHOLD", "0.50"))
+CONTEXT_WINDOW_TOKENS = int(os.getenv("COMPACT_REMINDER_CONTEXT_WINDOW", "1000000"))
+SYSTEM_PROMPT_OVERHEAD_TOKENS = int(os.getenv("COMPACT_REMINDER_SYSTEM_OVERHEAD", "100000"))
+CHARS_PER_TOKEN = 4
+MIN_TURNS_FOR_REMINDER = 8
+TURN_COUNT_THRESHOLD = 40
+
+NEW_TASK_SIGNALS = [
+    "new task", "next task", "moving on", "different topic", "switch to",
+    "let's work on", "can you now", "unrelated question", "separate thing",
+    "change of topic", "on another note",
+]
+
+
+def read_transcript(transcript_path):
+    messages = []
+    try:
+        with open(transcript_path, "r") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    messages.append(json.loads(line))
+    except (OSError, json.JSONDecodeError):
+        pass
+    return messages
+
+
+def estimate_context_usage(messages):
+    total_chars = 0
+    assistant_turns = 0
+    user_turns = 0
+
+    for msg in messages:
+        role = msg.get("role", "")
+        content = msg.get("content", "")
+
+        if isinstance(content, str):
+            total_chars += len(content)
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict):
+                    text = block.get("text", "")
+                    total_chars += len(text)
+                    tool_input = block.get("input", "")
+                    if isinstance(tool_input, str):
+                        total_chars += len(tool_input)
+                    elif isinstance(tool_input, dict):
+                        total_chars += len(json.dumps(tool_input))
+                    tool_content = block.get("content", "")
+                    if isinstance(tool_content, str):
+                        total_chars += len(tool_content)
+                    elif isinstance(tool_content, list):
+                        for tc in tool_content:
+                            if isinstance(tc, dict):
+                                total_chars += len(tc.get("text", ""))
+                elif isinstance(block, str):
+                    total_chars += len(block)
+
+        if role == "assistant":
+            assistant_turns += 1
+        elif role == "user":
+            user_turns += 1
+
+    return {
+        "estimated_tokens": total_chars // CHARS_PER_TOKEN,
+        "assistant_turns": assistant_turns,
+        "total_turns": assistant_turns + user_turns,
+    }
+
+
+def should_remind(usage, prompt):
+    reasons = []
+    total_with_overhead = usage["estimated_tokens"] + SYSTEM_PROMPT_OVERHEAD_TOKENS
+    usage_fraction = total_with_overhead / CONTEXT_WINDOW_TOKENS
+
+    if usage_fraction >= USAGE_THRESHOLD and usage["assistant_turns"] >= MIN_TURNS_FOR_REMINDER:
+        pct = int(usage_fraction * 100)
+        reasons.append(
+            f"Estimated context usage is ~{pct}% "
+            f"(~{total_with_overhead // 1000}K tokens of {CONTEXT_WINDOW_TOKENS // 1000}K)"
+        )
+
+    if usage["total_turns"] >= TURN_COUNT_THRESHOLD:
+        reasons.append(
+            f"Conversation has {usage['total_turns']} turns "
+            f"(tool results may inflate actual context beyond text estimate)"
+        )
+
+    prompt_lower = prompt.lower()
+    if any(s in prompt_lower for s in NEW_TASK_SIGNALS) and usage["assistant_turns"] >= MIN_TURNS_FOR_REMINDER:
+        reasons.append("User appears to be starting a new task")
+
+    return (len(reasons) > 0, reasons)
+
+
+def main():
+    try:
+        input_data = json.load(sys.stdin)
+    except (json.JSONDecodeError, EOFError):
+        sys.exit(0)
+
+    transcript_path = input_data.get("transcript_path", "")
+    prompt = input_data.get("prompt", "")
+
+    if not transcript_path:
+        sys.exit(0)
+
+    messages = read_transcript(transcript_path)
+    if not messages:
+        sys.exit(0)
+
+    usage = estimate_context_usage(messages)
+    remind, reasons = should_remind(usage, prompt)
+
+    if remind:
+        reason_list = "\n".join(f"  - {r}" for r in reasons)
+        print(
+            f"Compact reminder: Consider suggesting /compact to the user.\n"
+            f"Reasons:\n{reason_list}\n"
+            f"Mention this naturally — e.g., at the end of your response, "
+            f"suggest: \"This is a good point to /compact the conversation "
+            f"to free up context space.\""
+        )
+
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
+HOOK
+
+chmod +x "$DEST"
+echo "  Installed compact-reminder.py → $DEST"
+
+# 2. Patch settings.json to add the hook
+if [ ! -f "$SETTINGS" ]; then
+  echo '{}' > "$SETTINGS"
+fi
+
+# Check if hook already exists
+if jq -e '.hooks.UserPromptSubmit[]?.hooks[]? | select(.command | contains("compact-reminder"))' "$SETTINGS" >/dev/null 2>&1; then
+  echo "  Hook already configured in $SETTINGS — skipping"
+else
+  TMP=$(mktemp)
+  jq '
+    .hooks //= {} |
+    .hooks.UserPromptSubmit //= [] |
+    .hooks.UserPromptSubmit += [{
+      "hooks": [{
+        "type": "command",
+        "command": "python3 ~/.claude/hooks/compact-reminder.py"
+      }]
+    }]
+  ' "$SETTINGS" > "$TMP"
+  mv "$TMP" "$SETTINGS"
+  echo "  Added UserPromptSubmit hook to $SETTINGS"
+fi
+
+echo ""
+echo "Done! The hook runs automatically on every prompt."
+echo ""
+echo "  Triggers when:"
+echo "    - Context usage exceeds 50% (configurable via COMPACT_REMINDER_THRESHOLD)"
+echo "    - Conversation exceeds 40 turns"
+echo "    - User says 'new task', 'moving on', etc."
+echo ""
+echo "  Claude will suggest /compact when appropriate."
+echo ""
+echo "  Configuration (env vars):"
+echo "    COMPACT_REMINDER_THRESHOLD=0.50       # 0.0-1.0"
+echo "    COMPACT_REMINDER_CONTEXT_WINDOW=1000000"
+echo "    COMPACT_REMINDER_SYSTEM_OVERHEAD=100000"
